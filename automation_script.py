@@ -307,7 +307,25 @@ def split_rest_scenarios(path_to_folder, tile_name, base_scenario_name):
         run_cmd(f"bp batch split -i {input_path} -b {output_path}")
     return scenarios_nosplit
 
-def modify_new_scenarios(path_to_folder, tile_name, base_scenario_name, scenarios):
+
+def split_sc_mode(path_to_folder, tile_name, base_scenario_name):
+    scenario_dir = Path(path_to_folder) / f"{tile_name}_sc"
+    scenarios = [
+        d.name for d in scenario_dir.iterdir()
+        if d.is_dir() and d.name.startswith("ssp") and d.name != base_scenario_name
+    ]
+    #currently we go only for 3 scenarious
+    scenarios_nosplit = [s for s in scenarios if "_split" not in s]
+    scenarios_nosplit = ['ssp5_8_5_mri_esm2_0']
+        
+    for scenario in scenarios_nosplit:
+        input_path = scenario_dir / scenario
+        output_path = f"{input_path}_split"
+        run_cmd(f"bp batch split -i {input_path} -b {output_path} -sp dask -sc --p 0 --e 0 --s 0 --t 0 --n 76")
+    return scenarios_nosplit
+
+
+def copy_restart_files(path_to_folder, tile_name, base_scenario_name, scenarios):
     base_folder = f"{path_to_folder}/{tile_name}_sc/{base_scenario_name}_split"
     for scenario in scenarios:
         scenario_folder = f"{path_to_folder}/{tile_name}_sc/{scenario}_split"
@@ -419,18 +437,18 @@ def main():
         # scenario processing
         scenarios = split_rest_scenarios(path_to_folder, tile_name, base_scenario_name)
         print(scenarios)
-        modify_new_scenarios(path_to_folder, tile_name, base_scenario_name, scenarios)
+        copy_restart_files(path_to_folder, tile_name, base_scenario_name, scenarios)
         process_remaining_scenarios(path_to_folder, tile_name, scenarios)
 
     elif args.mode == "base":
         print("[MODE] base — running base-scenario-only steps")
 
         # formerly-commented steps
-        #pull_tile(tile_name)
-        #run_gapfill(tile_name)
-        #generate_scenarios(tile_name)
-        #conform_runmask(tile_name, base_scenario_name)
-        #remove_tile(tile_name)
+        pull_tile(tile_name)
+        run_gapfill(tile_name)
+        generate_scenarios(tile_name)
+        conform_runmask(tile_name, base_scenario_name)
+        remove_tile(tile_name)
 
         # full pipeline uses your splitter to derive the base scenario path
         base_split_path = split_base_scenario(path_to_folder, tile_name, base_scenario_name)
@@ -480,9 +498,10 @@ def main():
 
             # use path_to_folder for base_split_path as requested
             base_split_path = f"{path_to_folder}/{tile_name}_sc/{base_scenario_name}"
-            scenarios = split_rest_scenarios(path_to_folder, tile_name, base_scenario_name)
+            print('base_split_path:',base_split_path)
+            scenarios = split_sc_mode(path_to_folder, tile_name, base_scenario_name)
             print("Scenarios to submit:", scenarios)
-            modify_new_scenarios(path_to_folder, tile_name, base_scenario_name, scenarios)
+            copy_restart_files(path_to_folder, tile_name, base_scenario_name, scenarios)
             process_remaining_scenarios(path_to_folder, tile_name, scenarios)
         
     # print completion status before finalizing

@@ -68,7 +68,7 @@ def modify_slurm(slurm_path: Path):
 
         # Ensure restart flags are in place
         if "mpirun" in line and "-l" in line and "disabled" in line:
-            updated_line = insert_flags_after_disabled(line)
+            #updated_line = insert_flags_after_disabled(line)
             if updated_line != line:
                 line = updated_line
                 changed = True
@@ -112,7 +112,7 @@ def modify_slurm_walltime(slurm_path: Path):
 
         # Ensure restart flags are in place
         if "mpirun" in line and "-l" in line and "disabled" in line:
-            updated_line = insert_flags_after_disabled(line)
+            #updated_line = insert_flags_after_disabled(line)
             if updated_line != line:
                 line = updated_line
                 changed = True
@@ -156,7 +156,7 @@ def main():
 
         # 2. Modify slurm_runner.sh
         #modify_slurm(batch_dst / "slurm_runner.sh")
-        modify_slurm_walltime(batch_dst / "slurm_runner.sh")
+        #modify_slurm_walltime(batch_dst / "slurm_runner.sh")
         #print(f"[EDIT] Updated slurm job.")
 
 if __name__ == "__main__":
