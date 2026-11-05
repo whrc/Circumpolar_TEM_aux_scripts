@@ -205,7 +205,6 @@ def _rewrite_retry_slurm(batch_path: Path, retry_path: Path) -> None:
 
     # Replace all batch_path occurrences with retry_path
     content = content.replace(batch_path.resolve().as_posix(), retry_path.resolve().as_posix())
-    content = content.replace(batch_path.as_posix(), retry_path.resolve().as_posix())
 
     # Append -retry to job name
     content = re.sub(
@@ -219,7 +218,7 @@ def _rewrite_retry_slurm(batch_path: Path, retry_path: Path) -> None:
         flag, path = m.group(1), m.group(2)
         if "-retry" in path:
             return m.group(0)
-        return f"#SBATCH {flag} {path}-retry"
+        return f"{flag} {path}-retry"
 
     content = re.sub(
         r"^(#SBATCH\s+(?:-o|-e))\s+(.+)$",
@@ -273,7 +272,12 @@ def wait_for_retry_jobs(split_path: Path, batch_ids: List[int]) -> None:
 
     split_name = split_path.name
     expected = {f"{split_name}-batch-{bid}-retry" for bid in batch_ids}
-    print(f"\n[WAIT] Monitoring {len(expected)} retry job(s). Poll every {POLL_SECONDS}s.")
+    
+    # Check if we are running interactively or in background
+    is_interactive = sys.stdout.isatty()
+    poll_interval = 10 if not is_interactive else POLL_SECONDS
+    
+    print(f"\n[WAIT] Monitoring {len(expected)} retry job(s). Poll every {poll_interval}s.")
 
     user = os.getenv("USER")
     if not user:
@@ -291,31 +295,59 @@ def wait_for_retry_jobs(split_path: Path, batch_ids: List[int]) -> None:
             )
             active = {line.strip() for line in result.stdout.splitlines()} & expected
         except subprocess.CalledProcessError as exc:
-            print(f"[WARN] squeue failed ({exc}), retrying in {POLL_SECONDS}s.")
-            time.sleep(POLL_SECONDS)
+            print(f"[WARN] squeue failed ({exc}), retrying in {poll_interval}s.")
+            time.sleep(poll_interval)
             continue
 
         if active:
             saw_jobs = True
             empty_streak = 0
-            print(f"[WAIT] {len(active)} job(s) still running. Next check in {POLL_SECONDS}s.")
-            time.sleep(POLL_SECONDS)
+            print(f"[WAIT] {len(active)} job(s) still running. Next check in {poll_interval}s.", flush=True)
+            time.sleep(poll_interval)
             continue
 
         elapsed = time.time() - start
         if not saw_jobs and elapsed < INITIAL_GRACE_SECONDS:
-            print(f"[WAIT] No jobs seen yet ({elapsed:.0f}s grace). Waiting {POLL_SECONDS}s.")
-            time.sleep(POLL_SECONDS)
+            print(f"[WAIT] No jobs seen yet ({elapsed:.0f}s grace). Waiting {poll_interval}s.", flush=True)
+            time.sleep(poll_interval)
             continue
 
         empty_streak += 1
         if empty_streak >= STABLE_EMPTY_POLLS:
             msg = "Queue clear — all retry jobs finished." if saw_jobs else \
                   "No retry jobs appeared in queue during grace period."
-            print(f"[WAIT] {msg}")
+            print(f"[WAIT] {msg}", flush=True)
             return
-        print(f"[WAIT] Queue empty ({empty_streak}/{STABLE_EMPTY_POLLS}). Waiting {POLL_SECONDS}s.")
-        time.sleep(POLL_SECONDS)
+        print(f"[WAIT] Queue empty ({empty_streak}/{STABLE_EMPTY_POLLS}). Waiting {poll_interval}s.", flush=True)
+        time.sleep(poll_interval)
+
+def monitor_existing_jobs(split_path: Path) -> None:
+    """Wait for any existing retry jobs to finish, then merge them."""
+    active_jobs = get_active_retry_jobs(split_path.name)
+    if not active_jobs:
+        return
+        
+    print(f"\n[INFO] Found {len(active_jobs)} active retry jobs. Entering monitor mode...")
+    
+    # Extract batch IDs from job names (e.g. Special_spin_Wetland_split-batch-0-retry)
+    batch_ids = []
+    for job in active_jobs:
+        try:
+            bid = int(job.split("-batch-")[1].split("-retry")[0])
+            batch_ids.append(bid)
+        except (IndexError, ValueError):
+            pass
+            
+    wait_for_retry_jobs(split_path, batch_ids)
+    
+    print("\n[STEP 5] Merging retry outputs back into batch outputs...")
+    for bid in batch_ids:
+        batch_dir = split_path / f"batch_{bid}"
+        print(f"\nbatch_{bid}:")
+        try:
+            merge_retry(batch_dir)
+        except Exception as exc:
+            print(f"  [ERROR] merge failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -418,29 +450,72 @@ def merge_retry(batch_path: Path) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
-    if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <split_dir>")
-        sys.exit(1)
+def get_active_retry_jobs(split_name: str) -> set:
+    user = os.getenv("USER")
+    if not user:
+        return set()
+    try:
+        result = subprocess.run(
+            ["squeue", "-h", "-u", user, "-o", "%j"],
+            check=True, text=True, capture_output=True,
+        )
+        return {line.strip() for line in result.stdout.splitlines() 
+                if line.strip().startswith(f"{split_name}-batch-") and line.strip().endswith("-retry")}
+    except Exception:
+        return set()
 
-    split_path = Path(sys.argv[1]).expanduser().resolve()
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Automatically merge retry outputs and resubmit failed cells.")
+    parser.add_argument("split_dir", type=str, help="Path to the batch split directory")
+    parser.add_argument("--force-submit", action="store_true", help="Force submission even if jobs are running")
+    args = parser.parse_args()
+
+    split_path = Path(args.split_dir).expanduser().resolve()
     if not split_path.exists() or not split_path.is_dir():
         print(f"[ERROR] Directory not found: {split_path}")
         sys.exit(1)
 
-    print(f"[INFO] Scanning {split_path} for incomplete batches...")
+    active_jobs = get_active_retry_jobs(split_path.name)
+    if active_jobs and not args.force_submit:
+        monitor_existing_jobs(split_path)
+        
+        print("\n[INFO] Re-checking completion...")
+        still_incomplete = collect_incomplete_batches(split_path)
+        if still_incomplete:
+            print(f"[WARN] {len(still_incomplete)} batch(es) still incomplete:")
+            for b in still_incomplete:
+                print(f"  batch_{b['id']}: {b['completed']}/{b['active']} cells completed")
+        else:
+            print("[INFO] All batches are now complete.")
+        return
+
+    print(f"[INFO] Step 1: Merging any existing retry outputs in {split_path}...")
+    merged_any = False
+    for batch_dir in get_batch_dirs(split_path):
+        if (batch_dir / RETRY_DIR_NAME / "output").exists():
+            print(f"\n{batch_dir.name}:")
+            try:
+                merge_retry(batch_dir)
+                merged_any = True
+            except Exception as exc:
+                print(f"  [ERROR] merge failed: {exc}")
+    
+    if not merged_any:
+        print("  No retry outputs found to merge.")
+
+    print(f"\n[INFO] Step 2: Scanning {split_path} for incomplete batches...")
     incomplete = collect_incomplete_batches(split_path)
 
     if not incomplete:
-        print("[INFO] No incomplete batches found. Nothing to do.")
+        print("[INFO] All batches are complete. Nothing to resubmit.")
         return
 
     print(f"\n[INFO] Found {len(incomplete)} incomplete batch(es):")
     for b in incomplete:
         print(f"  batch_{b['id']}: {b['completed']}/{b['active']} cells completed")
 
-    # Step 1: Prepare and submit all retry jobs
-    print("\n[STEP 1] Preparing and submitting retry jobs...")
+    print("\n[STEP 3] Preparing and submitting retry jobs...")
     submitted_ids = []
     for b in incomplete:
         print(f"\nbatch_{b['id']}:")
@@ -455,12 +530,10 @@ def main():
         print("[ERROR] No jobs were submitted.")
         sys.exit(1)
 
-    # Step 2: Wait
-    print("\n[STEP 2] Waiting for retry jobs to complete...")
+    print("\n[STEP 4] Waiting for retry jobs to complete...")
     wait_for_retry_jobs(split_path, submitted_ids)
 
-    # Step 3: Merge
-    print("\n[STEP 3] Merging retry outputs back into batch outputs...")
+    print("\n[STEP 5] Merging retry outputs back into batch outputs...")
     for b in incomplete:
         if b["id"] not in submitted_ids:
             continue
@@ -470,7 +543,6 @@ def main():
         except Exception as exc:
             print(f"  [ERROR] merge failed: {exc}")
 
-    # Final check
     print("\n[INFO] Re-checking completion...")
     still_incomplete = collect_incomplete_batches(split_path)
     if still_incomplete:

@@ -151,6 +151,14 @@ if __name__ == "__main__":
 
         started_batches += 1
         result = check_run_status(mask_file_path, nc_file_path)
+        
+        retry_folder = os.path.join(base_folder, batch_name, "retry")
+        if os.path.isdir(retry_folder):
+            retry_nc_file_path = os.path.join(retry_folder, "output", "run_status.nc")
+            retry_mask_file_path = os.path.join(retry_folder, "input", "run-mask.nc")
+            if os.path.exists(retry_mask_file_path) and os.path.exists(retry_nc_file_path):
+                check_run_status(retry_mask_file_path, retry_nc_file_path)
+
         if result is None:
             failed_batches.append(
                 {
