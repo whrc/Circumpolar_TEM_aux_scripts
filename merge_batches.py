@@ -728,25 +728,6 @@ def main() -> None:
         except (FileNotFoundError, ValueError, KeyError, json.JSONDecodeError) as exc:
             print(f"[ERROR] Restore requested but failed to load metadata: {exc}")
             sys.exit(1)
-        # region agent log
-        with open('/mnt/exacloud/ejafarov_woodwellclimate_org/wiemip/.cursor/debug-04a18c.log', 'a') as f:
-            import json as _json
-            f.write(_json.dumps({
-                "sessionId": "04a18c",
-                "id": "log_1",
-                "timestamp": 0,
-                "location": "merge_batches.py:732",
-                "message": "Check layout label and restore info",
-                "data": {
-                    "layout_label": layout_label,
-                    "restore_info_is_none": restore_info is None,
-                    "canvas_y": canvas_y,
-                    "canvas_x": canvas_x
-                },
-                "runId": "run1",
-                "hypothesisId": "H1"
-            }) + '\n')
-        # endregion
         if restore_info is None:
             if layout_label in ("batch_*/batch_info.json", "batch_layout.json"):
                 print(
