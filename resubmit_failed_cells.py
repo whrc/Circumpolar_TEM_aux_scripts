@@ -469,6 +469,13 @@ def main():
     parser = argparse.ArgumentParser(description="Automatically merge retry outputs and resubmit failed cells.")
     parser.add_argument("split_dir", type=str, help="Path to the batch split directory")
     parser.add_argument("--force-submit", action="store_true", help="Force submission even if jobs are running")
+    parser.add_argument(
+        "--only-batches",
+        nargs="*",
+        type=int,
+        metavar="N",
+        help="Limit submit/merge to these batch indices (e.g. 31 38 39). Others are ignored.",
+    )
     args = parser.parse_args()
 
     split_path = Path(args.split_dir).expanduser().resolve()
@@ -506,6 +513,18 @@ def main():
 
     print(f"\n[INFO] Step 2: Scanning {split_path} for incomplete batches...")
     incomplete = collect_incomplete_batches(split_path)
+
+    if args.only_batches is not None:
+        want = set(args.only_batches)
+        before = len(incomplete)
+        incomplete = [b for b in incomplete if b["id"] in want]
+        missing = want - {b["id"] for b in incomplete}
+        if missing:
+            print(
+                f"[INFO] --only-batches: skipped (already complete or no run_status): "
+                f"{sorted(missing)}"
+            )
+        print(f"[INFO] --only-batches: {before} -> {len(incomplete)} incomplete batch(es)")
 
     if not incomplete:
         print("[INFO] All batches are complete. Nothing to resubmit.")

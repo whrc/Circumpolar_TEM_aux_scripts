@@ -35,6 +35,10 @@ Auto-detected from the split directory (first match wins):
    - Per-batch ``batch_*/batch_info.json`` with inclusive extents::
        min_y, max_y, min_x, max_x, global_Y, global_X
    - Already full-grid; restore is skipped.
+   - When ``batch_*/input/run-mask.nc`` is present, only cells with
+     ``run == 1`` are written. Batch bounding boxes often overlap; pasting
+     the full tile would overwrite earlier batches with FillValue and drop
+     most wetland cells (~430 left instead of ~1270).
 
 Usage
 -----
@@ -184,6 +188,82 @@ def _slices_for_batches_from_blocks(
             f"{len(blocks)} blocks; merging only listed batches by batch index."
         )
     return slices
+
+
+def load_batch_active_mask(
+    batch_dir: Path, expected_y: int, expected_x: int
+) -> np.ndarray | None:
+    """
+    Return a (Y, X) bool mask of active cells from batch input/run-mask.nc,
+    or None if the run-mask is missing (full-tile paste).
+    """
+    run_mask_path = batch_dir / "input" / "run-mask.nc"
+    if not run_mask_path.is_file():
+        return None
+    with nc.Dataset(run_mask_path) as mask_ds:
+        if RUN_MASK_VARIABLE not in mask_ds.variables:
+            raise ValueError(f"{run_mask_path} missing variable '{RUN_MASK_VARIABLE}'")
+        run = np.asarray(mask_ds.variables[RUN_MASK_VARIABLE][:])
+    if run.ndim != 2:
+        raise ValueError(f"Expected 2-D run-mask in {run_mask_path}, got {run.shape}")
+    if run.shape != (expected_y, expected_x):
+        raise ValueError(
+            f"{batch_dir.name} run-mask shape {run.shape} does not match "
+            f"layout tile ({expected_y}, {expected_x})"
+        )
+    return np.isfinite(run) & np.isclose(run, DEFAULT_ACTIVE_VALUE)
+
+
+def paste_tile_masked(
+    data_var,
+    tile: np.ndarray,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    active: np.ndarray | None,
+    *,
+    has_extra_dim: bool,
+    t_start: int | None = None,
+    t_end: int | None = None,
+) -> None:
+    """
+    Write ``tile`` into ``data_var`` at [y0:y1, x0:x1).
+
+    If ``active`` is set, only those spatial cells are updated (read-modify-write)
+    so overlapping legacy batch boxes do not clobber earlier results with FillValue.
+    """
+    if active is None:
+        if t_start is None:
+            if has_extra_dim:
+                data_var[:, :, y0:y1, x0:x1] = tile
+            else:
+                data_var[:, y0:y1, x0:x1] = tile
+        else:
+            if has_extra_dim:
+                data_var[t_start:t_end, :, y0:y1, x0:x1] = tile
+            else:
+                data_var[t_start:t_end, y0:y1, x0:x1] = tile
+        return
+
+    if t_start is None:
+        if has_extra_dim:
+            current = np.array(data_var[:, :, y0:y1, x0:x1])
+            current[:, :, active] = tile[:, :, active]
+            data_var[:, :, y0:y1, x0:x1] = current
+        else:
+            current = np.array(data_var[:, y0:y1, x0:x1])
+            current[:, active] = tile[:, active]
+            data_var[:, y0:y1, x0:x1] = current
+    else:
+        if has_extra_dim:
+            current = np.array(data_var[t_start:t_end, :, y0:y1, x0:x1])
+            current[:, :, active] = tile[:, :, active]
+            data_var[t_start:t_end, :, y0:y1, x0:x1] = current
+        else:
+            current = np.array(data_var[t_start:t_end, y0:y1, x0:x1])
+            current[:, active] = tile[:, active]
+            data_var[t_start:t_end, y0:y1, x0:x1] = current
 
 
 def get_variable_files(batches: list[Path], pattern: str) -> list[str]:
@@ -407,6 +487,7 @@ def merge_variable(
             setattr(data_var, attr, val)
 
         print(f"  Filling  canvas for {var_name}")
+        masked_batches = 0
         for batch, slc in zip(batches, batch_slices):
             src_file = batch / "output" / var_name
             if not src_file.exists():
@@ -416,12 +497,16 @@ def merge_variable(
                 continue
 
             y0, y1, x0, x1 = slc["y0"], slc["y1"], slc["x0"], slc["x1"]
+            expected_y = y1 - y0
+            expected_x = x1 - x0
+            active = load_batch_active_mask(batch, expected_y, expected_x)
+            if active is not None:
+                masked_batches += 1
+
             with nc.Dataset(src_file) as src_ds:
                 data_var_name_local = _pick_data_var_name(src_ds)
                 src_var = src_ds.variables[data_var_name_local]
                 row_dim, col_dim = _spatial_dim_names(src_ds)
-                expected_y = y1 - y0
-                expected_x = x1 - x0
                 got_y = int(src_ds.dimensions[row_dim].size)
                 got_x = int(src_ds.dimensions[col_dim].size)
                 if got_y != expected_y or got_x != expected_x:
@@ -436,16 +521,38 @@ def merge_variable(
                     for t_start in range(0, n_time, time_chunk):
                         t_end = min(t_start + time_chunk, n_time)
                         if extra_dim:
-                            chunk_data = src_var[t_start:t_end, :, :, :]
-                            data_var[t_start:t_end, :, y0:y1, x0:x1] = chunk_data
+                            chunk_data = np.array(src_var[t_start:t_end, :, :, :])
                         else:
-                            chunk_data = src_var[t_start:t_end, :, :]
-                            data_var[t_start:t_end, y0:y1, x0:x1] = chunk_data
+                            chunk_data = np.array(src_var[t_start:t_end, :, :])
+                        paste_tile_masked(
+                            data_var,
+                            chunk_data,
+                            y0,
+                            y1,
+                            x0,
+                            x1,
+                            active,
+                            has_extra_dim=bool(extra_dim),
+                            t_start=t_start,
+                            t_end=t_end,
+                        )
                 else:
-                    if extra_dim:
-                        data_var[:, :, y0:y1, x0:x1] = src_var[:]
-                    else:
-                        data_var[:, y0:y1, x0:x1] = src_var[:]
+                    tile = np.array(src_var[:])
+                    paste_tile_masked(
+                        data_var,
+                        tile,
+                        y0,
+                        y1,
+                        x0,
+                        x1,
+                        active,
+                        has_extra_dim=bool(extra_dim),
+                    )
+
+        if masked_batches:
+            print(
+                f"  Used run-mask active cells for {masked_batches}/{len(batches)} batches"
+            )
 
     print(f"  Saved    {out_path}")
     return out_path
@@ -729,9 +836,9 @@ def main() -> None:
             print(f"[ERROR] Restore requested but failed to load metadata: {exc}")
             sys.exit(1)
         if restore_info is None:
-            if layout_label == "batch_*/batch_info.json":
+            if layout_label in ("batch_*/batch_info.json", "batch_layout.json"):
                 print(
-                    "[INFO] Legacy batch_info layout is already full-grid; "
+                    f"[INFO] {layout_label} layout is already full-grid; "
                     "skipping restore."
                 )
                 do_restore = False
